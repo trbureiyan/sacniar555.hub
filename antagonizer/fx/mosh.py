@@ -73,3 +73,67 @@ class Datamosh:
             self.prev_gray = None
         self.prev_out = out
         return out
+
+
+def residual_mosh(prev_out, prev_src, cur, mvx, mvy, block, res_gain=1.0):
+    """What a decoder does with a P-frame on the wrong reference: warp(wrong) + residual.
+    residual = cur - warp(right reference). With prev_out == prev_src this returns cur exactly."""
+    base = warp_by_motion(prev_out, mvx, mvy, block).astype(np.int16)
+    if res_gain:
+        res = cur.astype(np.int16) - warp_by_motion(prev_src, mvx, mvy, block)
+        base += res if res_gain == 1.0 else (res * res_gain).astype(np.int16)
+    return np.clip(base, 0, 255).astype(np.uint8)
+
+
+def heal_mask(H, W, centre, progress, block=16, seed=5):
+    """Blocks already refreshed: grows outward from centre=(x,y) with ragged macroblock edges."""
+    by, bx = -(-H // block), -(-W // block)
+    yy, xx = np.mgrid[:by, :bx]
+    d = np.hypot((xx + 0.5) * block - centre[0], (yy + 0.5) * block - centre[1])
+    d = d / d.max() * 0.75 + np.random.default_rng(seed).random((by, bx)) * 0.25
+    m = d < progress * (d.max() + 1e-6) if progress < 1 else np.ones((by, bx), bool)
+    return np.repeat(np.repeat(m, block, 0), block, 1)[:H, :W]
+
+
+def dead_frame(cur, prev, mvx, mvy, block, base=90):
+    """The grey 'lost reference' frame: flat base plus the residual only."""
+    res = cur.astype(np.int16) - warp_by_motion(prev, mvx, mvy, block)
+    return np.clip(base + res, 0, 255).astype(np.uint8)
+
+
+class Mosh2:
+    """Narrative mosh: 'carry' (dropped keyframe at a cut), 'bloom' (only where the subject moves),
+    'dead' (grey residual frame), 'off'."""
+
+    def __init__(self, block=8, search=6):
+        self.block, self.search = block, search
+        self.prev_out = self.prev_src = self.prev_gray = None
+        self.mode = "off"
+
+    def step(self, cur, gray, mode, centre=None, progress=0.0, region=None, gain=1.0, res_gain=1.0):
+        out = cur
+        if mode != "off" and self.prev_out is not None:
+            scale = max(1, cur.shape[0] // gray.shape[0])
+            by, bx = gray.shape[0] // self.block, gray.shape[1] // self.block
+            mvx, mvy = estimate_motion(self.prev_gray, gray, self.block, self.search)
+            # across a hard cut the vectors are noise; calm them so the old picture stays readable
+            if np.abs(gray.astype(np.int16) - self.prev_gray).mean() > 40:
+                mvx, mvy = np.zeros((by, bx), np.int16), np.zeros((by, bx), np.int16)
+            wx = np.rint(mvx * gain * scale).astype(np.int16); wy = np.rint(mvy * gain * scale).astype(np.int16)
+            b = self.block * scale
+            if mode == "carry":
+                if self.mode != "carry":      # the keyframe is "dropped": hold the old picture
+                    out = self.prev_out.copy()
+                else:
+                    out = residual_mosh(self.prev_out, self.prev_src, cur, wx, wy, b, res_gain)
+                m = heal_mask(cur.shape[0], cur.shape[1], centre or (cur.shape[1] / 2, cur.shape[0] / 2), progress, b)
+                out[m] = cur[m]
+            elif mode == "bloom":
+                smear = residual_mosh(self.prev_out, self.prev_src, cur, wx, wy, b, res_gain)
+                out = cur.copy()
+                out[region] = smear[region]
+            elif mode == "dead":
+                out = dead_frame(cur, self.prev_src, wx, wy, b)
+        self.prev_out, self.prev_src, self.prev_gray = out, cur, gray
+        self.mode = mode
+        return out
